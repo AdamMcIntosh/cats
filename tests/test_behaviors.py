@@ -1,0 +1,100 @@
+import os
+import sys
+
+SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, SRC_DIR)
+
+from win32_layered import get_desktop_metrics
+from sprites import CAT_CATALOG, SpriteBank, ROW_WALK, ROW_RUN, ROW_JUMP, ROW_SLEEP, ROW_STRETCH, ROW_PLAY
+from cat_ai import (
+    CursorTracker,
+    DesktopCat,
+    STATE_WALK,
+    STATE_RUN,
+    STATE_JUMP,
+    STATE_SLEEP,
+    STATE_STRETCH,
+    STATE_PLAY,
+    STATE_CHASE_CURSOR,
+)
+
+
+def test_all_behaviors():
+    metrics = get_desktop_metrics()
+    bank = SpriteBank(152)
+    assert len(CAT_CATALOG) == 4
+
+    cats = [DesktopCat(spec, bank, 800 + i * 160, 700) for i, spec in enumerate(CAT_CATALOG)]
+    cursor = CursorTracker((1200, 600))
+
+    c0 = cats[0]
+
+    # 1. Free 2D screen walk
+    c0.command_walk(metrics)
+    assert c0.state == STATE_WALK
+    start_pos = (c0.x, c0.y)
+    for _ in range(30):
+        c0.update(1 / 60.0, cursor, metrics, cats)
+    assert (c0.x, c0.y) != start_pos and c0.row == ROW_WALK
+
+    # 2. Run / Zoomies
+    c0.command_run(metrics)
+    assert c0.state == STATE_RUN
+    c0.update(1 / 60.0, cursor, metrics, cats)
+    assert c0.row in (ROW_RUN, ROW_JUMP)
+
+    # 3. Parabolic Jump
+    c0.command_jump(metrics, target=(c0.x + 180, c0.y))
+    assert c0.state == STATE_JUMP
+    saw_airborne = False
+    for _ in range(75):
+        c0.update(1 / 60.0, cursor, metrics, cats)
+        if c0._visual_y_offset < -20.0:
+            saw_airborne = True
+    assert saw_airborne, "Cat should lift smoothly along parabolic jump arc"
+
+    # 4. Stretch & Play
+    c0.command_stretch()
+    assert c0.state == STATE_STRETCH
+    c0.update(0.1, cursor, metrics, cats)
+    assert c0.row == ROW_STRETCH
+
+    c0.command_play()
+    assert c0.state == STATE_PLAY
+    c0.update(0.25, cursor, metrics, cats)
+    assert c0.row == ROW_PLAY
+
+    # 5. Navigate, jump onto, and sleep right on the Windows Taskbar!
+    c2 = cats[2]
+    c2.x, c2.y = 1000.0, float(metrics["taskbar_y"] - 140)
+    c2.command_sleep_on_taskbar(metrics, cats)
+    for _ in range(360):
+        c2.update(1 / 60.0, cursor, metrics, cats)
+        if c2.state == STATE_SLEEP:
+            break
+    assert c2.state == STATE_SLEEP, f"Expected STATE_SLEEP on taskbar, got {c2.state}"
+    assert c2.state_duration >= 300.0, f"Expected >= 300s (5 min) nap duration, got {c2.state_duration}"
+    assert abs(c2.y - metrics["taskbar_y"]) < 1.0, f"Expected cat on taskbar_y={metrics['taskbar_y']}, got {c2.y}"
+    assert c2.row == ROW_SLEEP
+
+    # 6. Chase mouse cursor & bat paws upon catching it!
+    c1 = cats[1]
+    c1.x, c1.y = 500.0, 500.0
+    c1.command_toggle_chase_cursor(True)
+    assert c1.state == STATE_CHASE_CURSOR
+    for _ in range(180):
+        cursor.update((900, 600), 1 / 60.0)
+        c1.update(1 / 60.0, cursor, metrics, cats)
+    assert abs(c1.x - 900) < 95.0, "Cat should chase and reach the mouse cursor"
+    assert c1.row == ROW_PLAY, "Cat should bat paws playfully once it catches the cursor"
+
+    # 7. Scale resizing
+    bank.set_scale(184)
+    frame_bytes = bank.render_frame("white", ROW_SLEEP, 6, False, c2.particles)
+    assert len(frame_bytes) == bank.canvas_w * bank.canvas_h * 4
+
+    print("ALL BEHAVIOR & RENDERING TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    test_all_behaviors()
