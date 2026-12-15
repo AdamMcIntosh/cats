@@ -132,6 +132,33 @@ def test_all_behaviors():
         assert len(awake_after) == 1, f"Expected 1 cat awake after handoff, got {[c.id for c in awake_after]}"
         assert awake_after[0].id != first_id, "Expected a DIFFERENT random cat to wake up on handoff!"
 
+        # Manually awakening a particular cat must sleep the current one AND NOT affect _random_queue!
+        by_id = {c.id: c for c in app.cats}
+        # Set up deterministic test state: ginger awake, others sleeping, queue = ['grey', 'brown', 'white']
+        for cid, c in by_id.items():
+            if cid == "ginger":
+                c.wake_up_for_turn()
+                c.command_walk(app.metrics)
+            else:
+                c.place_sleeping_on_taskbar(app.metrics, app.cats, waiting_turn=True)
+        app._active_cat_id = "ginger"
+        app._prev_active_cat_id = "ginger"
+        app._random_queue = ["grey", "brown", "white"]
+        queue_snapshot = list(app._random_queue)
+
+        # Manually awaken 'white' (who is NOT at the front of the queue)
+        app.wake_specific_cat(by_id["white"])
+        assert by_id["ginger"].is_sleeping_or_heading_to_sleep, "Current awake cat (ginger) must go to sleep"
+        assert not by_id["white"].is_sleeping_or_heading_to_sleep, "Manually selected cat (white) must wake up"
+        assert app._random_queue == queue_snapshot, f"Random queue must remain untouched! Expected {queue_snapshot}, got {app._random_queue}"
+
+        # Now let ginger finish curling to sleep and then put 'white' to sleep -> 'grey' (front of untouched queue) must wake next!
+        by_id["ginger"].place_sleeping_on_taskbar(app.metrics, app.cats, waiting_turn=True)
+        by_id["white"].place_sleeping_on_taskbar(app.metrics, app.cats, waiting_turn=True)
+        app._update_rotation(1 / 60.0)
+        assert not by_id["grey"].is_sleeping_or_heading_to_sleep, "Next cat from preserved random queue ('grey') must wake up!"
+        assert app._random_queue[:2] == ["brown", "white"], f"Expected remaining queue ['brown', 'white'], got {app._random_queue}"
+
         # Manual All-Cats command wakes all 4 cats simultaneously
         app.command_all("walk")
         assert app.all_cats_mode is True

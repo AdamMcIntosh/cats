@@ -77,6 +77,7 @@ class DesktopCatSanctuaryApp:
         self._group_nap_remaining = 0.0
         self._active_cat_id: str | None = None
         self._prev_active_cat_id: str | None = None
+        self._random_queue: list[str] = []
 
         # Create hidden message window for the native Win32 System Tray icon (allow foreground for clean menu dismiss)
         self.tray_msg_wnd = LayeredCatWindow(16, 16, title="DesktopCatTrayMsg", no_activate=False)
@@ -194,9 +195,15 @@ class DesktopCatSanctuaryApp:
             self.cats[0].enabled = True
             self.windows[self.cats[0].id].show()
 
-        # Default startup: pick 1 RANDOM enabled cat to be awake; place the others peacefully sleeping on the taskbar!
+        # Default startup: build shuffled random turn queue, pop 1st cat to start awake, sleep the rest on taskbar!
         enabled_cats = [c for c in self.cats if c.enabled]
-        awake_cat = random.choice(enabled_cats)
+        self._random_queue.clear()
+        self._refill_random_queue()
+        first_id = self._random_queue.pop(0) if self._random_queue else enabled_cats[0].id
+        if not self._random_queue:
+            self._refill_random_queue(exclude_first_id=first_id)
+
+        awake_cat = next((c for c in enabled_cats if c.id == first_id), enabled_cats[0])
         self._active_cat_id = awake_cat.id
         self._prev_active_cat_id = awake_cat.id
         awake_cat.waiting_for_turn = False
@@ -221,8 +228,61 @@ class DesktopCatSanctuaryApp:
         else:
             awake_cat.command_walk(self.metrics)
 
+    def _refill_random_queue(self, exclude_first_id: str | None = None):
+        """Append a fresh randomly shuffled cycle of enabled, non-infinite-sleeping cat IDs."""
+        ids = [c.id for c in self.cats if c.enabled and not c.lock_infinite_sleep]
+        if not ids:
+            return
+        random.shuffle(ids)
+        if exclude_first_id and len(ids) >= 2 and ids[0] == exclude_first_id:
+            swap_idx = random.randint(1, len(ids) - 1)
+            ids[0], ids[swap_idx] = ids[swap_idx], ids[0]
+        self._random_queue.extend(ids)
+
+    def _pop_next_from_random_queue(self, sleeping_ready: list[DesktopCat]) -> DesktopCat:
+        """
+        Pull the next cat in order from `self._random_queue` without disturbing other queued entries.
+        If the front entry happens to be the cat that literally just went to sleep, skip over it
+        while leaving it in place so it keeps its upcoming queued turn right after!
+        """
+        ready_map = {c.id: c for c in sleeping_ready}
+
+        for _ in range(2):
+            for idx, cid in enumerate(self._random_queue):
+                if cid in ready_map and (cid != self._prev_active_cat_id or len(ready_map) == 1):
+                    self._random_queue.pop(idx)
+                    if not self._random_queue:
+                        self._refill_random_queue(exclude_first_id=cid)
+                    return ready_map[cid]
+            # No eligible ready entry currently in queue -> append a fresh shuffled round
+            tail_exclude = self._random_queue[-1] if self._random_queue else self._prev_active_cat_id
+            self._refill_random_queue(exclude_first_id=tail_exclude)
+
+        # Fallback if only _prev_active_cat_id was in queue
+        pool = [c for c in sleeping_ready if c.id != self._prev_active_cat_id] or sleeping_ready
+        chosen = pool[0]
+        if not self._random_queue:
+            self._refill_random_queue(exclude_first_id=chosen.id)
+        return chosen
+
+    def wake_specific_cat(self, cat: DesktopCat):
+        """
+        Manually awaken a particular cat: puts the currently awake cat to sleep on the taskbar,
+        wakes `cat`, and does NOT modify `self._random_queue` at all!
+        """
+        if not cat.enabled:
+            self.set_cat_enabled(cat, True)
+        self.all_cats_mode = False
+        self._activate_single_cat(cat)
+        if cat.is_sleeping_or_heading_to_sleep or cat.lock_infinite_sleep:
+            cat.wake_up_for_turn()
+        self._refresh_panel_labels()
+
     def _activate_single_cat(self, cat: DesktopCat):
-        """Ensure waking a single specific cat retires any previous awake cat when in 1-cat turn mode."""
+        """
+        Ensure waking a single specific cat puts any currently awake cat to sleep
+        without modifying `self._random_queue`.
+        """
         self._group_nap_remaining = 0.0
         cat.waiting_for_turn = False
         if not self.all_cats_mode:
@@ -310,11 +370,10 @@ class DesktopCatSanctuaryApp:
             self._prev_active_cat_id = awake_now[0].id
             awake_now[0].waiting_for_turn = False
         elif len(heading_to_sleep) == 0:
-            # Active cat has curled up asleep on the taskbar! Wake the next random sleeping cat!
+            # Active cat has curled up asleep on the taskbar! Pull the next cat from the preserved random queue!
             sleeping_ready = [c for c in unlocked if c.state == STATE_SLEEP]
             if sleeping_ready:
-                pool = [c for c in sleeping_ready if c.id != self._prev_active_cat_id] or sleeping_ready
-                next_cat = random.choice(pool)
+                next_cat = self._pop_next_from_random_queue(sleeping_ready)
                 self._active_cat_id = next_cat.id
                 self._prev_active_cat_id = next_cat.id
                 next_cat.wake_up_for_turn()
@@ -476,6 +535,7 @@ class DesktopCatSanctuaryApp:
             ("item", 1, f"{cat.name} ({cat.breed}) — {cat.status_text}", False, False),
             ("item", 108, f"Rename {cat.name}...", False, True),
             ("separator",),
+            ("item", 110, f"Wake {cat.name} (Sleeps Current)", not cat.is_sleeping_or_heading_to_sleep, True),
             ("item", 101, "Chase Mouse Cursor", cat.lock_chase_cursor, True),
             ("item", 102, "Walk Around Screen", False, True),
             ("item", 103, "Run / Zoomies!", False, True),
@@ -505,6 +565,10 @@ class DesktopCatSanctuaryApp:
             ("separator",),
             ("item", 310, "Summon All 4 Cats", all(c.enabled for c in self.cats), True),
         ]
+        wake_submenu = [
+            ("item", 370 + i, f"Wake {c.name} ({c.breed})", c.enabled and not c.is_sleeping_or_heading_to_sleep, True)
+            for i, c in enumerate(self.cats)
+        ]
         rename_submenu = [
             ("item", 350 + i, f"Rename {c.name} ({c.breed})...", False, True)
             for i, c in enumerate(self.cats)
@@ -527,6 +591,7 @@ class DesktopCatSanctuaryApp:
             ("item", 209, "All Infinite Sleep (Toggle)", all(c.lock_infinite_sleep for c in self.cats if c.enabled), True),
             ("item", 210, "1-Cat Random Turn Mode", not self.all_cats_mode, True),
             ("separator",),
+            ("submenu", "Wake Specific Cat", wake_submenu),
             ("submenu", "Active Cats", cats_submenu),
             ("submenu", "Rename Cats", rename_submenu),
             ("submenu", "Cat Size", size_submenu),
@@ -569,6 +634,8 @@ class DesktopCatSanctuaryApp:
                 target_cat.command_toggle_infinite_sleep(self.metrics, self.cats)
                 if was_inf and not target_cat.lock_infinite_sleep:
                     self._activate_single_cat(target_cat)
+            elif cmd == 110:
+                self.wake_specific_cat(target_cat)
             elif cmd == 502:
                 self.set_cat_enabled(target_cat, False)
 
@@ -600,6 +667,8 @@ class DesktopCatSanctuaryApp:
                 self.set_cat_enabled(c, True)
         elif 350 <= cmd < 354:
             self.open_rename_dialog(self.cats[cmd - 350], near_pos=menu_pos)
+        elif 370 <= cmd < 374:
+            self.wake_specific_cat(self.cats[cmd - 370])
         elif 400 <= cmd <= 700:
             new_size = cmd - 400
             if any(px == new_size for px, _ in SIZE_PRESETS):
@@ -700,6 +769,7 @@ class DesktopCatSanctuaryApp:
         self._cat_vars: dict[str, tk.BooleanVar] = {}
         self._name_labels: dict[str, tk.Label] = {}
         self._status_labels: dict[str, tk.Label] = {}
+        self._wake_btn_refs: dict[str, tk.Button] = {}
         self._chase_btn_refs: dict[str, tk.Button] = {}
         self._inf_sleep_btn_refs: dict[str, tk.Button] = {}
 
@@ -814,6 +884,14 @@ class DesktopCatSanctuaryApp:
 
             ctrls = tk.Frame(card, bg="#1B2234")
             ctrls.grid(row=0, column=2, sticky="e")
+
+            wake_b = self._make_small_btn(
+                ctrls,
+                "☀️ Wake",
+                lambda c=cat: self.wake_specific_cat(c),
+            )
+            wake_b.pack(side="left", padx=3)
+            self._wake_btn_refs[cat.id] = wake_b
 
             chase_b = self._make_small_btn(
                 ctrls,
@@ -1010,6 +1088,13 @@ class DesktopCatSanctuaryApp:
             if lbl is not None:
                 txt = cat.status_text if cat.enabled else "Resting off-screen (Hidden)"
                 lbl.configure(text=txt)
+            wbtn = self._wake_btn_refs.get(cat.id)
+            if wbtn is not None:
+                is_awake = cat.enabled and not cat.is_sleeping_or_heading_to_sleep
+                wbtn.configure(
+                    text="☀️ Awake" if is_awake else "☀️ Wake",
+                    bg="#15803D" if is_awake else "#28344F",
+                )
             cbtn = self._chase_btn_refs.get(cat.id)
             if cbtn is not None:
                 cbtn.configure(bg="#7C3AED" if cat.lock_chase_cursor else "#28344F")
