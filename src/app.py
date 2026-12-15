@@ -12,7 +12,14 @@ from win32_layered import (
     show_native_popup_menu,
 )
 from sprites import CAT_CATALOG, SpriteBank
-from cat_ai import CursorTracker, DesktopCat, STATE_CHASE_CURSOR
+from cat_ai import (
+    CursorTracker,
+    DesktopCat,
+    STATE_CHASE_CURSOR,
+    STATE_GO_TASKBAR,
+    STATE_SLEEP,
+    STATE_SLEEP_ENTER,
+)
 from settings import load_settings, save_settings
 
 
@@ -65,8 +72,14 @@ class DesktopCatSanctuaryApp:
         self._rename_dialog: tk.Toplevel | None = None
         self._resize_save_after_id = None
 
-        # Create hidden message window for the native Win32 System Tray icon
-        self.tray_msg_wnd = LayeredCatWindow(16, 16, title="DesktopCatTrayMsg")
+        # Single-awake random turn rotation state (default: False = 1 random cat awake at a time)
+        self.all_cats_mode = False
+        self._group_nap_remaining = 0.0
+        self._active_cat_id: str | None = None
+        self._prev_active_cat_id: str | None = None
+
+        # Create hidden message window for the native Win32 System Tray icon (allow foreground for clean menu dismiss)
+        self.tray_msg_wnd = LayeredCatWindow(16, 16, title="DesktopCatTrayMsg", no_activate=False)
         self.tray_msg_wnd.on_tray_left_click = self.toggle_control_panel
         self.tray_msg_wnd.on_tray_right_click = self._show_tray_menu
         self.tray_icon = SystemTrayIcon(
@@ -98,6 +111,7 @@ class DesktopCatSanctuaryApp:
         self.root.geometry(f"{pw}x{ph}+{px}+{py}")
 
         self.root.bind("<Configure>", self._on_root_configure)
+        self.root.bind("<Unmap>", self._on_root_unmap)
 
         # Closing panel minimizes cleanly to tray so pets keep roaming
         self.root.protocol("WM_DELETE_WINDOW", self.hide_control_panel)
@@ -112,6 +126,11 @@ class DesktopCatSanctuaryApp:
         self._ui_refresh_timer = 0.0
 
         self.root.after(16, self._tick)
+
+    def _on_root_unmap(self, event):
+        # If user clicks the [-] Minimize button on the window titlebar, hide cleanly to System Tray
+        if event.widget is self.root and self.root.state() == "iconic":
+            self.root.after(10, self.hide_control_panel)
 
     def _on_root_configure(self, event):
         if event.widget is self.root and self.root.state() == "normal":
@@ -175,14 +194,133 @@ class DesktopCatSanctuaryApp:
             self.cats[0].enabled = True
             self.windows[self.cats[0].id].show()
 
-        self.cats[0]._temp_chase_remaining = 12.0
-        self.cats[0].spawn_particle("alert", offset_y=-0.68, vy=-18.0, size_ratio=0.19, life=0.95)
-        self.cats[0]._enter_state(STATE_CHASE_CURSOR)
-        self.cats[1].command_run(self.metrics)
-        self.cats[2].command_sleep_on_taskbar(self.metrics, self.cats)
-        self.cats[3].command_stretch()
+        # Default startup: pick 1 RANDOM enabled cat to be awake; place the others peacefully sleeping on the taskbar!
+        enabled_cats = [c for c in self.cats if c.enabled]
+        awake_cat = random.choice(enabled_cats)
+        self._active_cat_id = awake_cat.id
+        self._prev_active_cat_id = awake_cat.id
+        awake_cat.waiting_for_turn = False
+        awake_cat.energy = random.uniform(0.75, 0.95)
+
+        placed_sleepers: list[DesktopCat] = []
+        for c in self.cats:
+            if c is not awake_cat:
+                c.place_sleeping_on_taskbar(self.metrics, placed_sleepers, waiting_turn=(len(enabled_cats) >= 2))
+                placed_sleepers.append(c)
+
+        # Give the chosen random awake cat a lively opening action
+        opening = random.choice(["chase_greet", "run", "stretch", "walk"])
+        if opening == "chase_greet":
+            awake_cat._temp_chase_remaining = 10.0
+            awake_cat.spawn_particle("alert", offset_y=-0.68, vy=-18.0, size_ratio=0.19, life=0.95)
+            awake_cat._enter_state(STATE_CHASE_CURSOR)
+        elif opening == "run":
+            awake_cat.command_run(self.metrics)
+        elif opening == "stretch":
+            awake_cat.command_stretch()
+        else:
+            awake_cat.command_walk(self.metrics)
+
+    def _activate_single_cat(self, cat: DesktopCat):
+        """Ensure waking a single specific cat retires any previous awake cat when in 1-cat turn mode."""
+        self._group_nap_remaining = 0.0
+        cat.waiting_for_turn = False
+        if not self.all_cats_mode:
+            self._active_cat_id = cat.id
+            self._prev_active_cat_id = cat.id
+            for other in self.cats:
+                if other is not cat and other.enabled and not other.is_sleeping_or_heading_to_sleep:
+                    other.waiting_for_turn = True
+                    other.command_sleep_on_taskbar(self.metrics, self.cats, infinite=False)
+
+    def resume_single_cat_rotation(self):
+        """Return from manual All-Cats mode back to 1 random cat awake at a time."""
+        self.all_cats_mode = False
+        self._group_nap_remaining = 0.0
+        unlocked = [c for c in self.cats if c.enabled and not c.lock_infinite_sleep]
+        if not unlocked:
+            self._refresh_panel_labels()
+            return
+        awake_now = [c for c in unlocked if not c.is_sleeping_or_heading_to_sleep]
+        keep = random.choice(awake_now) if awake_now else random.choice(unlocked)
+        self._active_cat_id = keep.id
+        self._prev_active_cat_id = keep.id
+        if keep.is_sleeping_or_heading_to_sleep:
+            keep.wake_up_for_turn()
+        else:
+            keep.waiting_for_turn = False
+        for other in unlocked:
+            if other is not keep:
+                other.waiting_for_turn = True
+                if not other.is_sleeping_or_heading_to_sleep:
+                    other.command_sleep_on_taskbar(self.metrics, self.cats, infinite=False)
+        self._refresh_panel_labels()
+
+    def _update_rotation(self, dt: float):
+        """
+        Enforce single-awake random turn rotation unless `self.all_cats_mode` was manually triggered:
+        when the active cat goes to sleep on the taskbar, wake the next random sleeping cat!
+        """
+        if self._group_nap_remaining > 0.0:
+            self._group_nap_remaining = max(0.0, self._group_nap_remaining - dt)
+            if self._group_nap_remaining > 0.0:
+                return
+
+        unlocked = [c for c in self.cats if c.enabled and not c.lock_infinite_sleep]
+        if not unlocked:
+            return
+
+        if self.all_cats_mode:
+            for c in unlocked:
+                c.waiting_for_turn = False
+            awake_or_heading = [c for c in unlocked if c.state != STATE_SLEEP]
+            # Once cats naturally tire out down to <= 1 awake, seamlessly resume 1-cat turn rotation
+            if len(awake_or_heading) <= 1 and len(unlocked) >= 2:
+                self.all_cats_mode = False
+                if awake_or_heading:
+                    self._active_cat_id = awake_or_heading[0].id
+                    self._prev_active_cat_id = awake_or_heading[0].id
+            else:
+                return
+
+        # 1-cat-at-a-time mode
+        if len(unlocked) == 1:
+            unlocked[0].waiting_for_turn = False
+            self._active_cat_id = unlocked[0].id
+            return
+
+        for c in unlocked:
+            if c.state == STATE_SLEEP:
+                c.waiting_for_turn = True
+
+        awake_now = [c for c in unlocked if not c.is_sleeping_or_heading_to_sleep]
+        heading_to_sleep = [c for c in unlocked if c.state in (STATE_GO_TASKBAR, STATE_SLEEP_ENTER)]
+
+        if len(awake_now) > 1:
+            keep = next((c for c in awake_now if c.id == self._active_cat_id), None) or random.choice(awake_now)
+            self._active_cat_id = keep.id
+            self._prev_active_cat_id = keep.id
+            keep.waiting_for_turn = False
+            for extra in awake_now:
+                if extra is not keep:
+                    extra.waiting_for_turn = True
+                    extra.command_sleep_on_taskbar(self.metrics, self.cats, infinite=False)
+        elif len(awake_now) == 1:
+            self._active_cat_id = awake_now[0].id
+            self._prev_active_cat_id = awake_now[0].id
+            awake_now[0].waiting_for_turn = False
+        elif len(heading_to_sleep) == 0:
+            # Active cat has curled up asleep on the taskbar! Wake the next random sleeping cat!
+            sleeping_ready = [c for c in unlocked if c.state == STATE_SLEEP]
+            if sleeping_ready:
+                pool = [c for c in sleeping_ready if c.id != self._prev_active_cat_id] or sleeping_ready
+                next_cat = random.choice(pool)
+                self._active_cat_id = next_cat.id
+                self._prev_active_cat_id = next_cat.id
+                next_cat.wake_up_for_turn()
 
     def _handle_cat_double_click(self, cat: DesktopCat):
+        self._activate_single_cat(cat)
         cat.spawn_particle("heart", offset_y=-0.64, vy=-32.0, size_ratio=0.18, life=1.2)
         action = random.choice(["jump", "stretch", "play", "run"])
         if action == "jump":
@@ -318,6 +456,8 @@ class DesktopCatSanctuaryApp:
             ("item", 207, "All Play & Bat", False, True),
             ("item", 208, "All Sleep on Taskbar (5+ min)", False, True),
             ("item", 209, "All Infinite Sleep (Toggle)", all(c.lock_infinite_sleep for c in self.cats if c.enabled), True),
+            ("separator",),
+            ("item", 210, "1-Cat Random Turn Mode", not self.all_cats_mode, True),
         ]
         active_count = sum(1 for c in self.cats if c.enabled)
         cats_submenu = [
@@ -385,6 +525,7 @@ class DesktopCatSanctuaryApp:
             ("item", 207, "All Play & Bat", False, True),
             ("item", 208, "All Sleep on Taskbar (5+ min)", False, True),
             ("item", 209, "All Infinite Sleep (Toggle)", all(c.lock_infinite_sleep for c in self.cats if c.enabled), True),
+            ("item", 210, "1-Cat Random Turn Mode", not self.all_cats_mode, True),
             ("separator",),
             ("submenu", "Active Cats", cats_submenu),
             ("submenu", "Rename Cats", rename_submenu),
@@ -401,22 +542,33 @@ class DesktopCatSanctuaryApp:
         if target_cat is not None:
             if cmd == 101:
                 target_cat.command_toggle_chase_cursor()
+                if target_cat.lock_chase_cursor:
+                    self._activate_single_cat(target_cat)
             elif cmd == 102:
+                self._activate_single_cat(target_cat)
                 target_cat.command_walk(self.metrics)
             elif cmd == 103:
+                self._activate_single_cat(target_cat)
                 target_cat.command_run(self.metrics)
             elif cmd == 104:
+                self._activate_single_cat(target_cat)
                 target_cat.command_jump(self.metrics)
             elif cmd == 105:
+                self._activate_single_cat(target_cat)
                 target_cat.command_stretch()
             elif cmd == 106:
+                self._activate_single_cat(target_cat)
                 target_cat.command_play()
             elif cmd == 107:
+                target_cat.waiting_for_turn = True
                 target_cat.command_sleep_on_taskbar(self.metrics, self.cats)
             elif cmd == 108:
                 self.open_rename_dialog(target_cat, near_pos=menu_pos)
             elif cmd == 109:
+                was_inf = target_cat.lock_infinite_sleep
                 target_cat.command_toggle_infinite_sleep(self.metrics, self.cats)
+                if was_inf and not target_cat.lock_infinite_sleep:
+                    self._activate_single_cat(target_cat)
             elif cmd == 502:
                 self.set_cat_enabled(target_cat, False)
 
@@ -438,6 +590,8 @@ class DesktopCatSanctuaryApp:
             self.command_all("sleep")
         elif cmd == 209:
             self.command_all("infinite_sleep_toggle")
+        elif cmd == 210:
+            self.resume_single_cat_rotation()
         elif 300 <= cmd < 304:
             c = self.cats[cmd - 300]
             self.set_cat_enabled(c, not c.enabled)
@@ -488,36 +642,55 @@ class DesktopCatSanctuaryApp:
 
         if action == "chase_toggle":
             any_not_locked = any(not c.lock_chase_cursor for c in active)
+            if any_not_locked:
+                self.all_cats_mode = True
+                self._group_nap_remaining = 0.0
             for c in active:
                 c.command_toggle_chase_cursor(any_not_locked)
         elif action == "chase_on":
+            self.all_cats_mode = True
+            self._group_nap_remaining = 0.0
             for c in active:
                 c.command_toggle_chase_cursor(True)
         elif action == "chase_off":
             for c in active:
                 c.command_toggle_chase_cursor(False)
-        elif action == "walk":
+        elif action in ("walk", "run", "jump", "stretch", "play"):
+            # Manually specified with ALL cats -> wake all active cats together!
+            self.all_cats_mode = True
+            self._group_nap_remaining = 0.0
             for c in active:
-                c.command_walk(self.metrics)
-        elif action == "run":
-            for c in active:
-                c.command_run(self.metrics)
-        elif action == "jump":
-            for c in active:
-                c.command_jump(self.metrics)
-        elif action == "stretch":
-            for c in active:
-                c.command_stretch()
-        elif action == "play":
-            for c in active:
-                c.command_play()
+                c.waiting_for_turn = False
+                if action == "walk":
+                    c.command_walk(self.metrics)
+                elif action == "run":
+                    c.command_run(self.metrics)
+                elif action == "jump":
+                    c.command_jump(self.metrics)
+                elif action == "stretch":
+                    c.command_stretch()
+                elif action == "play":
+                    c.command_play()
         elif action == "sleep":
+            # Group 5-minute nap on taskbar; afterwards 1 random cat wakes up into turn rotation
+            self.all_cats_mode = False
+            self._group_nap_remaining = 300.0
             for c in active:
+                c.waiting_for_turn = True
                 c.command_sleep_on_taskbar(self.metrics, self.cats, infinite=False)
         elif action == "infinite_sleep_toggle":
             any_not_inf = any(not c.lock_infinite_sleep for c in active)
-            for c in active:
-                c.command_toggle_infinite_sleep(self.metrics, self.cats, enable=any_not_inf)
+            if any_not_inf:
+                self.all_cats_mode = False
+                self._group_nap_remaining = 0.0
+                for c in active:
+                    c.command_toggle_infinite_sleep(self.metrics, self.cats, enable=True)
+            else:
+                for c in active:
+                    c.lock_infinite_sleep = False
+                # Resume default 1-random-cat-awake rotation when waking from infinite sleep
+                self.resume_single_cat_rotation()
+                return
         self._refresh_panel_labels()
 
     # ---------------- Sleek DPI-Responsive & Resizable Control Panel UI ----------------
@@ -645,7 +818,11 @@ class DesktopCatSanctuaryApp:
             chase_b = self._make_small_btn(
                 ctrls,
                 "🎯 Chase",
-                lambda c=cat: (c.command_toggle_chase_cursor(), self._refresh_panel_labels()),
+                lambda c=cat: (
+                    c.command_toggle_chase_cursor(),
+                    self._activate_single_cat(c) if c.lock_chase_cursor else None,
+                    self._refresh_panel_labels(),
+                ),
             )
             chase_b.pack(side="left", padx=3)
             self._chase_btn_refs[cat.id] = chase_b
@@ -653,19 +830,27 @@ class DesktopCatSanctuaryApp:
             self._make_small_btn(
                 ctrls,
                 "🦘 Jump",
-                lambda c=cat: (c.command_jump(self.metrics), self._refresh_panel_labels()),
+                lambda c=cat: (self._activate_single_cat(c), c.command_jump(self.metrics), self._refresh_panel_labels()),
             ).pack(side="left", padx=3)
 
             self._make_small_btn(
                 ctrls,
                 "😴 Nap",
-                lambda c=cat: (c.command_sleep_on_taskbar(self.metrics, self.cats, infinite=False), self._refresh_panel_labels()),
+                lambda c=cat: (
+                    setattr(c, "waiting_for_turn", True),
+                    c.command_sleep_on_taskbar(self.metrics, self.cats, infinite=False),
+                    self._refresh_panel_labels(),
+                ),
             ).pack(side="left", padx=3)
 
             inf_b = self._make_small_btn(
                 ctrls,
                 "🌙 ∞ Sleep",
-                lambda c=cat: (c.command_toggle_infinite_sleep(self.metrics, self.cats), self._refresh_panel_labels()),
+                lambda c=cat: (
+                    c.command_toggle_infinite_sleep(self.metrics, self.cats),
+                    self._activate_single_cat(c) if not c.lock_infinite_sleep else None,
+                    self._refresh_panel_labels(),
+                ),
             )
             inf_b.pack(side="left", padx=3)
             self._inf_sleep_btn_refs[cat.id] = inf_b
@@ -690,14 +875,27 @@ class DesktopCatSanctuaryApp:
         cmd_box = tk.Frame(main_area, bg="#121621", pady=8)
         cmd_box.grid(row=1, column=0, sticky="ew")
 
+        cmd_hdr = tk.Frame(cmd_box, bg="#121621")
+        cmd_hdr.pack(fill="x", pady=(2, 6))
+
         tk.Label(
-            cmd_box,
+            cmd_hdr,
             text="COMMAND ALL CATS",
             font=("Segoe UI Semibold", 8),
             fg="#64748B",
             bg="#121621",
             anchor="w",
-        ).pack(fill="x", pady=(2, 6))
+        ).pack(side="left")
+
+        self._turn_mode_btn = self._make_small_btn(
+            cmd_hdr,
+            "🔄 Mode: 1 Random Cat Awake",
+            self.resume_single_cat_rotation,
+            bg="#1E293B",
+            padx=8,
+            pady=2,
+        )
+        self._turn_mode_btn.pack(side="right")
 
         grid_r1 = tk.Frame(cmd_box, bg="#121621")
         grid_r1.pack(fill="x", pady=2)
@@ -826,6 +1024,18 @@ class DesktopCatSanctuaryApp:
                 bg="#9333EA" if any_locked else "#2D3B59",
             )
 
+        if hasattr(self, "_turn_mode_btn"):
+            if self.all_cats_mode:
+                self._turn_mode_btn.configure(
+                    text="🔄 Resume 1-Cat Turn Mode (All Awake)",
+                    bg="#0F766E",
+                )
+            else:
+                self._turn_mode_btn.configure(
+                    text="🔄 Mode: 1 Random Cat Awake",
+                    bg="#1E293B",
+                )
+
         if hasattr(self, "_all_inf_sleep_btn"):
             any_inf = any(c.lock_infinite_sleep and c.enabled for c in self.cats)
             self._all_inf_sleep_btn.configure(
@@ -852,9 +1062,19 @@ class DesktopCatSanctuaryApp:
         if not self._running:
             return
 
+        # Process queued Win32 tray & cat window input events safely outside WndProc!
+        self.tray_msg_wnd.process_events()
+        if not self._running:
+            return
+        for wnd in list(self.windows.values()):
+            wnd.process_events()
+            if not self._running:
+                return
+
         now = time.perf_counter()
-        dt = min(0.05, max(0.001, now - self._last_tick))
+        raw_dt = now - self._last_tick
         self._last_tick = now
+        dt = 0.016 if raw_dt > 0.1 else max(0.001, raw_dt)
 
         self._metrics_timer += dt
         if self._metrics_timer >= 2.0:
@@ -868,6 +1088,7 @@ class DesktopCatSanctuaryApp:
             reassert_top = True
 
         self.cursor_tracker.update(get_cursor_pos(), dt)
+        self._update_rotation(dt)
 
         for cat in self.cats:
             wnd = self.windows[cat.id]

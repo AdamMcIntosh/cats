@@ -1,3 +1,4 @@
+import collections
 import ctypes
 from ctypes import wintypes
 from PIL import Image
@@ -45,6 +46,7 @@ SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 
 # Messages
+WM_NULL = 0x0000
 WM_DESTROY = 0x0002
 WM_MOUSEACTIVATE = 0x0021
 WM_SETCURSOR = 0x0020
@@ -263,6 +265,9 @@ user32.TrackPopupMenu.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
 
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+
 user32.CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
 user32.CreateIconIndirect.restype = wintypes.HICON
 
@@ -363,10 +368,16 @@ _HAND_CURSOR = None
 
 @WNDPROC
 def _cat_wnd_proc(hwnd, msg, wparam, lparam):
+    """
+    Pure Win32 WndProc callback.
+    IMPORTANT: Never invoke Tkinter methods or modal Win32 loops (TrackPopupMenu) directly inside
+    this ctypes callback—doing so corrupts _tkinter's Tcl/GIL thread state! Instead, queue events
+    onto `win.pending_events` and process them safely on the main Python tick loop.
+    """
     win = _WINDOW_REGISTRY.get(int(hwnd) if hwnd else 0)
     if win is not None:
         if msg == WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE
+            return MA_NOACTIVATE if win.no_activate else 1
         if msg == WM_SETCURSOR:
             global _HAND_CURSOR
             if _HAND_CURSOR is None:
@@ -376,39 +387,36 @@ def _cat_wnd_proc(hwnd, msg, wparam, lparam):
         if msg == WM_LBUTTONDOWN:
             gx, gy = get_cursor_pos()
             user32.SetCapture(hwnd)
-            if win.on_mouse_down:
-                win.on_mouse_down(gx, gy)
+            win.pending_events.append(("ldown", gx, gy))
             return 0
         if msg == WM_MOUSEMOVE:
             gx, gy = get_cursor_pos()
-            if win.on_mouse_move:
-                win.on_mouse_move(gx, gy)
+            # Coalesce consecutive move events so queue stays tiny
+            if win.pending_events and win.pending_events[-1][0] == "move":
+                win.pending_events[-1] = ("move", gx, gy)
+            else:
+                win.pending_events.append(("move", gx, gy))
             return 0
         if msg == WM_LBUTTONUP:
             gx, gy = get_cursor_pos()
             user32.ReleaseCapture()
-            if win.on_mouse_up:
-                win.on_mouse_up(gx, gy)
+            win.pending_events.append(("lup", gx, gy))
             return 0
         if msg == WM_LBUTTONDBLCLK:
             gx, gy = get_cursor_pos()
-            if win.on_double_click:
-                win.on_double_click(gx, gy)
+            win.pending_events.append(("dblclick", gx, gy))
             return 0
         if msg == WM_RBUTTONUP:
             gx, gy = get_cursor_pos()
-            if win.on_right_click:
-                win.on_right_click(gx, gy)
+            win.pending_events.append(("rclick", gx, gy))
             return 0
         if msg == WM_TRAYICON:
             event = lparam & 0xFFFF
             if event == WM_LBUTTONUP or event == WM_LBUTTONDBLCLK:
-                if win.on_tray_left_click:
-                    win.on_tray_left_click()
+                win.pending_events.append(("tray_lclick", 0, 0))
             elif event == WM_RBUTTONUP:
-                if win.on_tray_right_click:
-                    gx, gy = get_cursor_pos()
-                    win.on_tray_right_click(gx, gy)
+                gx, gy = get_cursor_pos()
+                win.pending_events.append(("tray_rclick", gx, gy))
             return 0
     return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
@@ -441,15 +449,17 @@ class LayeredCatWindow:
     Transparent pixels (alpha == 0) automatically pass clicks through to apps below!
     """
 
-    def __init__(self, width: int, height: int, title: str = "DesktopCat"):
+    def __init__(self, width: int, height: int, title: str = "DesktopCat", no_activate: bool = True):
         _ensure_class_registered()
         self.width = width
         self.height = height
         self.x = 200
         self.y = 200
         self.visible = False
+        self.no_activate = no_activate
+        self.pending_events: collections.deque = collections.deque()
 
-        # Event callbacks
+        # Event callbacks (dispatched safely from main loop via process_events)
         self.on_mouse_down = None
         self.on_mouse_move = None
         self.on_mouse_up = None
@@ -459,7 +469,9 @@ class LayeredCatWindow:
         self.on_tray_right_click = None
 
         hinst = kernel32.GetModuleHandleW(None)
-        ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        if no_activate:
+            ex_style |= WS_EX_NOACTIVATE
         self.hwnd = user32.CreateWindowExW(
             ex_style,
             _CLASS_NAME,
@@ -566,6 +578,25 @@ class LayeredCatWindow:
             ULW_ALPHA,
         )
 
+    def process_events(self):
+        """Drain queued Win32 input/tray events safely on the normal Python tick stack."""
+        while self.pending_events:
+            kind, gx, gy = self.pending_events.popleft()
+            if kind == "ldown" and self.on_mouse_down:
+                self.on_mouse_down(gx, gy)
+            elif kind == "move" and self.on_mouse_move:
+                self.on_mouse_move(gx, gy)
+            elif kind == "lup" and self.on_mouse_up:
+                self.on_mouse_up(gx, gy)
+            elif kind == "dblclick" and self.on_double_click:
+                self.on_double_click(gx, gy)
+            elif kind == "rclick" and self.on_right_click:
+                self.on_right_click(gx, gy)
+            elif kind == "tray_lclick" and self.on_tray_left_click:
+                self.on_tray_left_click()
+            elif kind == "tray_rclick" and self.on_tray_right_click:
+                self.on_tray_right_click(gx, gy)
+
     def destroy(self):
         self.hide()
         if self.old_bmp:
@@ -638,6 +669,25 @@ class SystemTrayIcon:
         self.nid.szTip = tooltip[:127]
         self.added = bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self.nid)))
 
+    def process_events(self):
+        """Drain queued Win32 input/tray events safely on the normal Python tick stack."""
+        while self.pending_events:
+            kind, gx, gy = self.pending_events.popleft()
+            if kind == "ldown" and self.on_mouse_down:
+                self.on_mouse_down(gx, gy)
+            elif kind == "move" and self.on_mouse_move:
+                self.on_mouse_move(gx, gy)
+            elif kind == "lup" and self.on_mouse_up:
+                self.on_mouse_up(gx, gy)
+            elif kind == "dblclick" and self.on_double_click:
+                self.on_double_click(gx, gy)
+            elif kind == "rclick" and self.on_right_click:
+                self.on_right_click(gx, gy)
+            elif kind == "tray_lclick" and self.on_tray_left_click:
+                self.on_tray_left_click()
+            elif kind == "tray_rclick" and self.on_tray_right_click:
+                self.on_tray_right_click(gx, gy)
+
     def destroy(self):
         if self.added:
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self.nid))
@@ -689,5 +739,6 @@ def show_native_popup_menu(hwnd: wintypes.HWND, x: int, y: int, items: list) -> 
         hwnd,
         None,
     )
+    user32.PostMessageW(hwnd, WM_NULL, 0, 0)
     user32.DestroyMenu(root_menu)
     return int(cmd)

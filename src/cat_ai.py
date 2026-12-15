@@ -105,6 +105,7 @@ class DesktopCat:
         # Persistent mode flags
         self.lock_chase_cursor = False    # Continuous cursor-chase toggle
         self.lock_infinite_sleep = False  # Indefinite sleep toggle
+        self.waiting_for_turn = False     # Asleep on taskbar waiting for active cat's shift to end
 
         # State & animation fields
         self.state = STATE_IDLE
@@ -166,11 +167,17 @@ class DesktopCat:
         self._zzz_timer = 0.0
 
     @property
+    def is_sleeping_or_heading_to_sleep(self) -> bool:
+        return self.state in (STATE_SLEEP, STATE_SLEEP_ENTER, STATE_GO_TASKBAR)
+
+    @property
     def status_text(self) -> str:
         if self.lock_infinite_sleep and self.state in (STATE_SLEEP, STATE_SLEEP_ENTER, STATE_GO_TASKBAR):
             if self.state == STATE_GO_TASKBAR:
                 return "Heading to Taskbar (∞ Sleep)"
             return "Sleeping Indefinitely (∞)"
+        if self.waiting_for_turn and self.state == STATE_SLEEP:
+            return "Sleeping on Taskbar (Next Turn)"
         return FRIENDLY_STATE_LABELS.get(self.state, self.state.title())
 
     @property
@@ -311,9 +318,34 @@ class DesktopCat:
 
     # ---------------- Explicit User / Menu Commands ----------------
 
+    def place_sleeping_on_taskbar(self, metrics: dict, other_cats: list["DesktopCat"] | None = None, waiting_turn: bool = True):
+        """Immediately place the cat peacefully curled up asleep on an open taskbar spot (used at startup)."""
+        self.lock_chase_cursor = False
+        self._temp_chase_remaining = 0.0
+        self._visual_y_offset = 0.0
+        self.waiting_for_turn = waiting_turn
+        tb_y = float(metrics["taskbar_y"])
+        self.x = self._choose_taskbar_spot(metrics, other_cats or [])
+        self.y = tb_y
+        self.target_x = self.x
+        self.target_y = tb_y
+        self._enter_state(STATE_SLEEP)
+        self.col = random.choice([5, 6, 7])
+
+    def wake_up_for_turn(self):
+        """Wake this sleeping cat up to take the active shift on screen."""
+        self.waiting_for_turn = False
+        self.lock_infinite_sleep = False
+        self.energy = random.uniform(0.72, 0.96)
+        if self.state == STATE_SLEEP:
+            self._enter_state(STATE_SLEEP_WAKE)
+        elif self.state in (STATE_SLEEP_ENTER, STATE_GO_TASKBAR):
+            self._enter_state(STATE_STRETCH)
+
     def command_walk(self, metrics: dict):
         self.lock_chase_cursor = False
         self.lock_infinite_sleep = False
+        self.waiting_for_turn = False
         self._temp_chase_remaining = 0.0
         self._pick_roam_target(metrics, prefer_far=False)
         self._enter_state(STATE_WALK)
@@ -321,12 +353,14 @@ class DesktopCat:
     def command_run(self, metrics: dict):
         self.lock_chase_cursor = False
         self.lock_infinite_sleep = False
+        self.waiting_for_turn = False
         self._temp_chase_remaining = 0.0
         self._pick_roam_target(metrics, prefer_far=True)
         self._enter_state(STATE_RUN)
 
     def command_jump(self, metrics: dict, target: tuple[float, float] | None = None, next_state: str = STATE_IDLE):
         self.lock_infinite_sleep = False
+        self.waiting_for_turn = False
         if self.state in (STATE_SLEEP, STATE_SLEEP_ENTER):
             self._visual_y_offset = 0.0
         if target is None:
@@ -343,11 +377,13 @@ class DesktopCat:
 
     def command_stretch(self):
         self.lock_infinite_sleep = False
+        self.waiting_for_turn = False
         self._visual_y_offset = 0.0
         self._enter_state(STATE_STRETCH)
 
     def command_play(self):
         self.lock_infinite_sleep = False
+        self.waiting_for_turn = False
         self._visual_y_offset = 0.0
         self._play_cycles_left = random.randint(2, 3)
         self._enter_state(STATE_PLAY)
@@ -397,6 +433,7 @@ class DesktopCat:
 
         if self.lock_chase_cursor:
             self.lock_infinite_sleep = False
+            self.waiting_for_turn = False
             self._visual_y_offset = 0.0
             self.spawn_particle("alert", offset_y=-0.68, vy=-18.0, size_ratio=0.19, life=0.85)
             self._enter_state(STATE_CHASE_CURSOR)
@@ -621,7 +658,7 @@ class DesktopCat:
             self._visual_y_offset = 0.0
             self.vx = 0.0
             self.vy = 0.0
-            if self.lock_infinite_sleep:
+            if self.lock_infinite_sleep or self.waiting_for_turn:
                 self._enter_state(STATE_SLEEP_ENTER)
             else:
                 self._enter_state(STATE_IDLE)
@@ -799,7 +836,7 @@ class DesktopCat:
                 life=1.9,
             )
 
-        if not self.lock_infinite_sleep and self.state_timer >= self.state_duration:
+        if not self.lock_infinite_sleep and not self.waiting_for_turn and self.state_timer >= self.state_duration:
             self._enter_state(STATE_SLEEP_WAKE)
 
     def _tick_sleep_wake(self, dt: float):

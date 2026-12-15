@@ -31,9 +31,10 @@ You can rename any of the 4 cats at any time — custom names are saved automati
 
 ---
 
-## Sleep Modes
+## Sleep & Turn Rotation Modes
 
-- **Timed Nap (`😴 Nap` / `😴 Sleep on Taskbar`)**: Sends the cat(s) to hop onto the Windows taskbar and sleep for a minimum of **5 minutes** (`300`–`480+` seconds) before waking up with a big stretch.
+- **1-Cat Random Turn Mode *(Default)***: Unless you manually trigger an **All Cats** wake action (`All Walk`, `All Run`, `All Jump`, `All Stretch`, `All Play`, or `All Chase Mouse`), **only 1 randomly chosen cat is awake at a time** while the others sleep peacefully on the Windows taskbar. Whenever the active cat goes to sleep, the next random sleeping cat automatically wakes up, stretches, and takes over! You can return from All-Cats mode anytime via **`🔄 Resume 1-Cat Turn Mode`**.
+- **Timed Nap (`😴 Nap` / `😴 Sleep on Taskbar`)**: Sends the cat(s) to hop onto the Windows taskbar and sleep (at least **5 minutes** for group/solo naps, or passing the turn to the next random sleeping cat in 1-cat rotation).
 - **Infinite Sleep (`🌙 ∞ Sleep` / `🌙 Infinite Sleep`)**: Separate toggle button (available per-cat, for all cats, and in right-click/system tray menus) that keeps the cat(s) sleeping indefinitely until toggled off (`☀️ Wake ∞ Sleep`) or given an active wake command.
 
 ---

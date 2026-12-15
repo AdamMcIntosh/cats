@@ -103,7 +103,48 @@ def test_all_behaviors():
     frame_bytes = bank.render_frame("white", ROW_SLEEP, 6, False, c2.particles)
     assert len(frame_bytes) == bank.canvas_w * bank.canvas_h * 4
 
-    print("ALL BEHAVIOR & RENDERING TESTS PASSED!")
+    # 8. App-level Single-Awake Random Rotation, Relay Handoff, All-Cats Override & Minimized Menu Actions
+    from app import DesktopCatSanctuaryApp
+    app = DesktopCatSanctuaryApp(start_minimized=True)
+    try:
+        # Enable all 4 cats for deterministic rotation test
+        for c in app.cats:
+            app.set_cat_enabled(c, True)
+            c.lock_infinite_sleep = False
+        app.resume_single_cat_rotation()
+
+        awake_initial = [c for c in app.cats if not c.is_sleeping_or_heading_to_sleep]
+        assert len(awake_initial) == 1, f"Expected exactly 1 awake cat by default, got {[c.id for c in awake_initial]}"
+        first_id = awake_initial[0].id
+
+        # Put the active cat to sleep and advance ticks until it reaches STATE_SLEEP -> next random cat MUST wake up!
+        awake_initial[0].waiting_for_turn = True
+        awake_initial[0].command_sleep_on_taskbar(app.metrics, app.cats)
+        for _ in range(420):
+            app._update_rotation(1 / 60.0)
+            for c in app.cats:
+                c.update(1 / 60.0, cursor, app.metrics, app.cats)
+            awake_now = [c for c in app.cats if not c.is_sleeping_or_heading_to_sleep]
+            if len(awake_now) == 1 and awake_now[0].id != first_id:
+                break
+
+        awake_after = [c for c in app.cats if not c.is_sleeping_or_heading_to_sleep]
+        assert len(awake_after) == 1, f"Expected 1 cat awake after handoff, got {[c.id for c in awake_after]}"
+        assert awake_after[0].id != first_id, "Expected a DIFFERENT random cat to wake up on handoff!"
+
+        # Manual All-Cats command wakes all 4 cats simultaneously
+        app.command_all("walk")
+        assert app.all_cats_mode is True
+        awake_all = [c for c in app.cats if not c.is_sleeping_or_heading_to_sleep]
+        assert len(awake_all) == 4, f"Expected all 4 cats awake on manual All-Cats command, got {len(awake_all)}"
+
+        # Test tray/context menu commands while minimized to system tray
+        app._dispatch_menu_cmd(208, None)  # All Sleep on Taskbar while withdrawn
+        app._dispatch_menu_cmd(210, None)  # Resume 1-Cat Turn Mode while withdrawn
+    finally:
+        app.quit_app()
+
+    print("ALL BEHAVIOR, ROTATION & MINIMIZED MENU TESTS PASSED!")
 
 
 if __name__ == "__main__":
