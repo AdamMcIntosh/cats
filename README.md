@@ -31,6 +31,13 @@ You can rename any of the 4 cats at any time — custom names are saved automati
 
 ---
 
+## Sleep Modes
+
+- **Timed Nap (`😴 Nap` / `😴 Sleep on Taskbar`)**: Sends the cat(s) to hop onto the Windows taskbar and sleep for a minimum of **5 minutes** (`300`–`480+` seconds) before waking up with a big stretch.
+- **Infinite Sleep (`🌙 ∞ Sleep` / `🌙 Infinite Sleep`)**: Separate toggle button (available per-cat, for all cats, and in right-click/system tray menus) that keeps the cat(s) sleeping indefinitely until toggled off (`☀️ Wake ∞ Sleep`) or given an active wake command.
+
+---
+
 ## Running from Source (With Python)
 
 Double-click **`Launch Desktop Cats.bat`** (runs without a console window), or run:

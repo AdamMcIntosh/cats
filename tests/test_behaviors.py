@@ -77,6 +77,16 @@ def test_all_behaviors():
     assert abs(c2.y - metrics["taskbar_y"]) < 1.0, f"Expected cat on taskbar_y={metrics['taskbar_y']}, got {c2.y}"
     assert c2.row == ROW_SLEEP
 
+    # 5b. Infinite Sleep toggle: never wakes up until toggled off!
+    c2.command_toggle_infinite_sleep(metrics, cats, enable=True)
+    assert c2.lock_infinite_sleep is True
+    for _ in range(100):
+        c2.update(20.0, cursor, metrics, cats)  # 2000 seconds (> 33 minutes!)
+    assert c2.state == STATE_SLEEP, "Cat with Infinite Sleep toggled ON should remain asleep indefinitely"
+    c2.command_toggle_infinite_sleep(metrics, cats, enable=False)
+    assert c2.lock_infinite_sleep is False
+    assert c2.state != STATE_SLEEP, "Toggling Infinite Sleep OFF should begin waking the cat"
+
     # 6. Chase mouse cursor & bat paws upon catching it!
     c1 = cats[1]
     c1.x, c1.y = 500.0, 500.0

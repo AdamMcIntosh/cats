@@ -103,7 +103,8 @@ class DesktopCat:
         self.facing_right = random.choice([True, False])
 
         # Persistent mode flags
-        self.lock_chase_cursor = False  # Continuous cursor-chase toggle
+        self.lock_chase_cursor = False    # Continuous cursor-chase toggle
+        self.lock_infinite_sleep = False  # Indefinite sleep toggle
 
         # State & animation fields
         self.state = STATE_IDLE
@@ -166,6 +167,10 @@ class DesktopCat:
 
     @property
     def status_text(self) -> str:
+        if self.lock_infinite_sleep and self.state in (STATE_SLEEP, STATE_SLEEP_ENTER, STATE_GO_TASKBAR):
+            if self.state == STATE_GO_TASKBAR:
+                return "Heading to Taskbar (∞ Sleep)"
+            return "Sleeping Indefinitely (∞)"
         return FRIENDLY_STATE_LABELS.get(self.state, self.state.title())
 
     @property
@@ -308,17 +313,20 @@ class DesktopCat:
 
     def command_walk(self, metrics: dict):
         self.lock_chase_cursor = False
+        self.lock_infinite_sleep = False
         self._temp_chase_remaining = 0.0
         self._pick_roam_target(metrics, prefer_far=False)
         self._enter_state(STATE_WALK)
 
     def command_run(self, metrics: dict):
         self.lock_chase_cursor = False
+        self.lock_infinite_sleep = False
         self._temp_chase_remaining = 0.0
         self._pick_roam_target(metrics, prefer_far=True)
         self._enter_state(STATE_RUN)
 
     def command_jump(self, metrics: dict, target: tuple[float, float] | None = None, next_state: str = STATE_IDLE):
+        self.lock_infinite_sleep = False
         if self.state in (STATE_SLEEP, STATE_SLEEP_ENTER):
             self._visual_y_offset = 0.0
         if target is None:
@@ -334,19 +342,27 @@ class DesktopCat:
         self._start_jump(tx, ty, arc_h=random.uniform(95.0, 155.0), next_state=next_state)
 
     def command_stretch(self):
+        self.lock_infinite_sleep = False
         self._visual_y_offset = 0.0
         self._enter_state(STATE_STRETCH)
 
     def command_play(self):
+        self.lock_infinite_sleep = False
         self._visual_y_offset = 0.0
         self._play_cycles_left = random.randint(2, 3)
         self._enter_state(STATE_PLAY)
 
-    def command_sleep_on_taskbar(self, metrics: dict, other_cats: list["DesktopCat"] | None = None):
+    def command_sleep_on_taskbar(self, metrics: dict, other_cats: list["DesktopCat"] | None = None, infinite: bool = False):
         self.lock_chase_cursor = False
+        self.lock_infinite_sleep = bool(infinite)
         self._temp_chase_remaining = 0.0
         self._visual_y_offset = 0.0
         tb_y = float(metrics["taskbar_y"])
+
+        # If already peacefully asleep on taskbar, just update the infinite lock without restarting curl animation
+        if self.state in (STATE_SLEEP, STATE_SLEEP_ENTER) and abs(self.y - tb_y) <= 12.0:
+            self.y = tb_y
+            return
 
         # Pick a cozy spot on the taskbar not crowded by another sleeping cat
         spot_x = self._choose_taskbar_spot(metrics, other_cats or [])
@@ -358,6 +374,21 @@ class DesktopCat:
             self.target_y = tb_y
             self._enter_state(STATE_GO_TASKBAR)
 
+    def command_toggle_infinite_sleep(self, metrics: dict, other_cats: list["DesktopCat"] | None = None, enable: bool | None = None):
+        if enable is None:
+            new_val = not self.lock_infinite_sleep
+        else:
+            new_val = bool(enable)
+
+        if new_val:
+            self.command_sleep_on_taskbar(metrics, other_cats, infinite=True)
+        else:
+            self.lock_infinite_sleep = False
+            if self.state == STATE_SLEEP:
+                self._enter_state(STATE_SLEEP_WAKE)
+            elif self.state in (STATE_SLEEP_ENTER, STATE_GO_TASKBAR):
+                self._enter_state(STATE_IDLE)
+
     def command_toggle_chase_cursor(self, enable: bool | None = None):
         if enable is None:
             self.lock_chase_cursor = not self.lock_chase_cursor
@@ -365,6 +396,7 @@ class DesktopCat:
             self.lock_chase_cursor = bool(enable)
 
         if self.lock_chase_cursor:
+            self.lock_infinite_sleep = False
             self._visual_y_offset = 0.0
             self.spawn_particle("alert", offset_y=-0.68, vy=-18.0, size_ratio=0.19, life=0.85)
             self._enter_state(STATE_CHASE_CURSOR)
@@ -589,9 +621,12 @@ class DesktopCat:
             self._visual_y_offset = 0.0
             self.vx = 0.0
             self.vy = 0.0
-            self._enter_state(STATE_IDLE)
-            self.row = ROW_JUMP
-            self.col = 6
+            if self.lock_infinite_sleep:
+                self._enter_state(STATE_SLEEP_ENTER)
+            else:
+                self._enter_state(STATE_IDLE)
+                self.row = ROW_JUMP
+                self.col = 6
 
     def _tick_jump(self, dt: float, metrics: dict):
         # Phases:
@@ -764,7 +799,7 @@ class DesktopCat:
                 life=1.9,
             )
 
-        if self.state_timer >= self.state_duration:
+        if not self.lock_infinite_sleep and self.state_timer >= self.state_duration:
             self._enter_state(STATE_SLEEP_WAKE)
 
     def _tick_sleep_wake(self, dt: float):

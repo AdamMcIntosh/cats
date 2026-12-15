@@ -316,7 +316,8 @@ class DesktopCatSanctuaryApp:
             ("item", 205, "All Jump!", False, True),
             ("item", 206, "All Big Stretch", False, True),
             ("item", 207, "All Play & Bat", False, True),
-            ("item", 208, "All Sleep on Taskbar", False, True),
+            ("item", 208, "All Sleep on Taskbar (5+ min)", False, True),
+            ("item", 209, "All Infinite Sleep (Toggle)", all(c.lock_infinite_sleep for c in self.cats if c.enabled), True),
         ]
         active_count = sum(1 for c in self.cats if c.enabled)
         cats_submenu = [
@@ -341,7 +342,8 @@ class DesktopCatSanctuaryApp:
             ("item", 104, "Jump!", False, True),
             ("item", 105, "Big Stretch", False, True),
             ("item", 106, "Play & Bat Paws", False, True),
-            ("item", 107, "Sleep on Taskbar", False, True),
+            ("item", 107, "Sleep on Taskbar (5+ min)", False, True),
+            ("item", 109, "Infinite Sleep (Toggle)", cat.lock_infinite_sleep, True),
             ("separator",),
             ("submenu", "Command All Cats", all_actions),
             ("submenu", f"Active Cats ({active_count}/4)", cats_submenu),
@@ -381,7 +383,8 @@ class DesktopCatSanctuaryApp:
             ("item", 205, "All Jump!", False, True),
             ("item", 206, "All Big Stretch", False, True),
             ("item", 207, "All Play & Bat", False, True),
-            ("item", 208, "All Sleep on Taskbar", False, True),
+            ("item", 208, "All Sleep on Taskbar (5+ min)", False, True),
+            ("item", 209, "All Infinite Sleep (Toggle)", all(c.lock_infinite_sleep for c in self.cats if c.enabled), True),
             ("separator",),
             ("submenu", "Active Cats", cats_submenu),
             ("submenu", "Rename Cats", rename_submenu),
@@ -412,6 +415,8 @@ class DesktopCatSanctuaryApp:
                 target_cat.command_sleep_on_taskbar(self.metrics, self.cats)
             elif cmd == 108:
                 self.open_rename_dialog(target_cat, near_pos=menu_pos)
+            elif cmd == 109:
+                target_cat.command_toggle_infinite_sleep(self.metrics, self.cats)
             elif cmd == 502:
                 self.set_cat_enabled(target_cat, False)
 
@@ -431,6 +436,8 @@ class DesktopCatSanctuaryApp:
             self.command_all("play")
         elif cmd == 208:
             self.command_all("sleep")
+        elif cmd == 209:
+            self.command_all("infinite_sleep_toggle")
         elif 300 <= cmd < 304:
             c = self.cats[cmd - 300]
             self.set_cat_enabled(c, not c.enabled)
@@ -506,7 +513,11 @@ class DesktopCatSanctuaryApp:
                 c.command_play()
         elif action == "sleep":
             for c in active:
-                c.command_sleep_on_taskbar(self.metrics, self.cats)
+                c.command_sleep_on_taskbar(self.metrics, self.cats, infinite=False)
+        elif action == "infinite_sleep_toggle":
+            any_not_inf = any(not c.lock_infinite_sleep for c in active)
+            for c in active:
+                c.command_toggle_infinite_sleep(self.metrics, self.cats, enable=any_not_inf)
         self._refresh_panel_labels()
 
     # ---------------- Sleek DPI-Responsive & Resizable Control Panel UI ----------------
@@ -517,6 +528,7 @@ class DesktopCatSanctuaryApp:
         self._name_labels: dict[str, tk.Label] = {}
         self._status_labels: dict[str, tk.Label] = {}
         self._chase_btn_refs: dict[str, tk.Button] = {}
+        self._inf_sleep_btn_refs: dict[str, tk.Button] = {}
 
         # Configure root grid so resizing expands content smoothly while keeping header & footer anchored
         self.root.grid_rowconfigure(1, weight=1)
@@ -647,8 +659,16 @@ class DesktopCatSanctuaryApp:
             self._make_small_btn(
                 ctrls,
                 "😴 Nap",
-                lambda c=cat: (c.command_sleep_on_taskbar(self.metrics, self.cats), self._refresh_panel_labels()),
+                lambda c=cat: (c.command_sleep_on_taskbar(self.metrics, self.cats, infinite=False), self._refresh_panel_labels()),
             ).pack(side="left", padx=3)
+
+            inf_b = self._make_small_btn(
+                ctrls,
+                "🌙 ∞ Sleep",
+                lambda c=cat: (c.command_toggle_infinite_sleep(self.metrics, self.cats), self._refresh_panel_labels()),
+            )
+            inf_b.pack(side="left", padx=3)
+            self._inf_sleep_btn_refs[cat.id] = inf_b
 
             var = tk.BooleanVar(value=cat.enabled)
             self._cat_vars[cat.id] = var
@@ -694,11 +714,11 @@ class DesktopCatSanctuaryApp:
 
         grid_r2 = tk.Frame(cmd_box, bg="#121621")
         grid_r2.pack(fill="x", pady=(5, 0))
-        for col_i in range(3):
+        for col_i in range(4):
             grid_r2.grid_columnconfigure(col_i, weight=1, uniform="r2")
 
         self._all_chase_btn = self._make_action_btn(
-            grid_r2, "🎯 Chase Mouse Cursor", lambda: self.command_all("chase_toggle"), bg="#7C3AED"
+            grid_r2, "🎯 Chase Mouse", lambda: self.command_all("chase_toggle"), bg="#7C3AED"
         )
         self._all_chase_btn.grid(row=0, column=0, sticky="ew", padx=3)
 
@@ -708,6 +728,11 @@ class DesktopCatSanctuaryApp:
         self._make_action_btn(
             grid_r2, "😴 Sleep on Taskbar", lambda: self.command_all("sleep"), bg="#1E3A5F"
         ).grid(row=0, column=2, sticky="ew", padx=3)
+
+        self._all_inf_sleep_btn = self._make_action_btn(
+            grid_r2, "🌙 Infinite Sleep", lambda: self.command_all("infinite_sleep_toggle"), bg="#1E3A5F"
+        )
+        self._all_inf_sleep_btn.grid(row=0, column=3, sticky="ew", padx=3)
 
         # 3. Footer Bar (Always anchored cleanly at bottom!)
         footer = tk.Frame(self.root, bg="#181E2E", padx=16, pady=10)
@@ -790,12 +815,22 @@ class DesktopCatSanctuaryApp:
             cbtn = self._chase_btn_refs.get(cat.id)
             if cbtn is not None:
                 cbtn.configure(bg="#7C3AED" if cat.lock_chase_cursor else "#28344F")
+            ibtn = self._inf_sleep_btn_refs.get(cat.id)
+            if ibtn is not None:
+                ibtn.configure(bg="#0284C7" if cat.lock_infinite_sleep else "#28344F")
 
         if hasattr(self, "_all_chase_btn"):
             any_locked = any(c.lock_chase_cursor and c.enabled for c in self.cats)
             self._all_chase_btn.configure(
-                text="🎯 Stop Chasing Mouse" if any_locked else "🎯 Chase Mouse Cursor",
+                text="🎯 Stop Chasing" if any_locked else "🎯 Chase Mouse",
                 bg="#9333EA" if any_locked else "#2D3B59",
+            )
+
+        if hasattr(self, "_all_inf_sleep_btn"):
+            any_inf = any(c.lock_infinite_sleep and c.enabled for c in self.cats)
+            self._all_inf_sleep_btn.configure(
+                text="☀️ Wake ∞ Sleep" if any_inf else "🌙 Infinite Sleep",
+                bg="#0284C7" if any_inf else "#1E3A5F",
             )
 
     def show_control_panel(self):
